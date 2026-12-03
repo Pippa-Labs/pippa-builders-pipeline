@@ -10,7 +10,9 @@ itself may not publish (a `reason` of IDENTITY_REFUSALS: pushed by somebody who
 is not the repository's builder, a token used twice, not a push). Every invoke
 carries a token requested for that attempt: the publisher accepts a token once.
 A published app whose API keys are not all added yet says so first, apart from
-the warnings that a push fixes.
+the warnings that a push fixes. A published version that uses Pippa's AI models
+(the publisher answers `inference: true`) also names the models manifest.yaml
+declares and how long it may work on one question.
 
 A run the account that pushed did not start (GITHUB_TRIGGERING_ACTOR is not
 GITHUB_ACTOR: somebody else's re-run) stops before anything else, with exit
@@ -89,6 +91,17 @@ REVIEW_GUIDE = "docs/REVIEW_AND_SHARING.md"
 PHRASE_LIMIT = 120
 NAME_LIMIT = 80
 VERSION_LIMIT = 40
+#: The model ids named for a version that uses Pippa's AI: at most this many (more than Pippa offers
+#: apps), each cut to this many characters.
+MODELS_COUNT = 8
+MODEL_LIMIT = 40
+#: A version that uses Pippa's AI runs in a Lambda whose timeout (the publisher's `timeout_seconds`)
+#: is its time per question plus this margin, so that it can still finish cleanly when the time for
+#: a question runs out. The comment names the time per question, not the timeout.
+AI_TIMEOUT_MARGIN_SECONDS = 20
+#: The longest timeout a Lambda function can have: a larger `timeout_seconds` is not one, so the
+#: comment then names no time.
+LAMBDA_TIMEOUT_LIMIT_SECONDS = 900
 #: A version number whose next one Pippa can suggest: 0.2.0 -> 0.2.1.
 PATCH_VERSION = re.compile(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})")
 #: Characters that could make text from manifest.yaml, in the middle of a sentence, into Markdown
@@ -326,6 +339,22 @@ def example_phrase(manifest: Mapping[str, Any] | None) -> str:
     return ""
 
 
+def model_ids(manifest: Mapping[str, Any] | None) -> list[str]:
+    """The `id` of each model manifest.yaml declares under `models:`, in order and each once; [] for none.
+
+    Pippa checked them before it published the version, so they are only read here: an entry of
+    another shape is left out, never guessed.
+    """
+    models = (manifest or {}).get("models")
+    ids: list[str] = []
+    for model in models if isinstance(models, list) else []:
+        value = model.get("id") if isinstance(model, dict) else None
+        text = truncate(" ".join(value.split()), MODEL_LIMIT) if isinstance(value, str) else ""
+        if text and text not in ids:
+            ids.append(text)
+    return ids[:MODELS_COUNT]
+
+
 def next_version(version: str) -> str:
     """The patch release after version (0.2.0 -> 0.2.1), or "" for a number of another shape."""
     match = PATCH_VERSION.fullmatch(version)
@@ -372,6 +401,21 @@ def runtime_warnings(reply: dict[str, Any]) -> list[str]:
         return []
     sentences = [" ".join(item.split()) for item in value if isinstance(item, str)]
     return [truncate(item, RUNTIME_WARNING_LIMIT) for item in sentences if item][:RUNTIME_WARNINGS_COUNT]
+
+
+def seconds_per_question(reply: dict[str, Any]) -> int:
+    """How long a version that uses Pippa's AI may work on one question; 0 when the reply does not say.
+
+    The publisher's `timeout_seconds` is the Lambda's timeout, AI_TIMEOUT_MARGIN_SECONDS more than
+    the time per question. Only a whole number of seconds that a Lambda function can have counts; a
+    publisher that predates the field sends none.
+    """
+    timeout = reply.get("timeout_seconds")
+    if isinstance(timeout, bool) or not isinstance(timeout, int):
+        return 0
+    if not AI_TIMEOUT_MARGIN_SECONDS < timeout <= LAMBDA_TIMEOUT_LIMIT_SECONDS:
+        return 0
+    return timeout - AI_TIMEOUT_MARGIN_SECONDS
 
 
 def identity_reason(reply: dict[str, Any]) -> str:
@@ -425,7 +469,9 @@ class Published(Outcome):
     GitHub emails the comment to whoever pushed, so it is written as that email: what happened,
     how to try this version in Pippa, and what to do when it is ready. Which steps apply depends
     on `change` (the app's first version, a new version number, or a draft pushed again) and on
-    whether everybody gets the version at once (`public`: review switched off).
+    whether everybody gets the version at once (`public`: review switched off). A version that
+    uses Pippa's AI models says so straight after the headline: which models, and how long it may
+    work on one question.
     """
 
     kind = "success"
@@ -464,6 +510,13 @@ class Published(Outcome):
         )
         self.phrase = example_phrase(manifest)
         self.guide_url = guide_url
+        #: This version uses Pippa's AI models: the publisher answers `inference: true`. Nothing else
+        #: counts, so a publisher that predates the field, or an app without models, changes nothing.
+        self.uses_ai = reply.get("inference") is True
+        #: The model ids manifest.yaml declares and the time per question (0: the reply does not
+        #: say), read only for a version that uses Pippa's AI.
+        self.models = model_ids(manifest) if self.uses_ai else []
+        self.seconds = seconds_per_question(reply) if self.uses_ai else 0
 
     @property
     def description(self) -> str:
@@ -489,7 +542,7 @@ class Published(Outcome):
 
     @property
     def message(self) -> str:
-        sections = [self._headline()]
+        sections = [self._headline(), self._ai()]
         if self.keys_missing:
             sections.append(self._keys())
         sections.append(self._try_it())
@@ -504,7 +557,8 @@ class Published(Outcome):
         return "\n\n".join(section for section in sections if section)
 
     # The pieces of the message. Names and numbers from manifest.yaml go through md_text, the
-    # example phrase through code_span: none of them can become a link, HTML or a mention.
+    # example phrase and the model ids through code_span: none of them can become a link, HTML or
+    # a mention.
 
     @property
     def _name(self) -> str:
@@ -553,6 +607,16 @@ class Published(Outcome):
                 return f"{headline} Everyone else keeps using {live}, your live version, until {v} is approved."
             return f"{headline} Your app isn't public yet."
         return f"{headline[:-1]} until Pippa Labs approves it."
+
+    def _ai(self) -> str:
+        """The line about Pippa's AI, after the headline; "" for a version that does not use it."""
+        if not self.uses_ai:
+            return ""
+        models = f": {', '.join(code_span(model) for model in self.models)}" if self.models else ""
+        if not self.seconds:
+            return f"Uses Pippa's AI{models}."
+        unit = "second" if self.seconds == 1 else "seconds"
+        return f"Uses Pippa's AI{models}; up to {self.seconds} {unit} per question."
 
     def _keys(self) -> str:
         keys = "\n".join(f" WARN {sentence}" for sentence in self.keys_missing)

@@ -1676,3 +1676,263 @@ def test_main_links_the_review_guide_of_the_repository_that_ran(app, tmp_path, m
     monkeypatch.delenv("GITHUB_REPOSITORY")
     assert hp.main(["--app-dir", str(app), "--run-url", RUN_URL, "--reference", REF, "--out-dir", str(out)]) == 0
     assert "REVIEW_AND_SHARING" not in json.loads((out / "comment.json").read_text())["body"]
+
+
+# ---- a version that uses Pippa's AI models: which ones, and how long it may work on a question ----
+#
+# For such a version the publisher's success answer says `inference: true` and the Lambda timeout it
+# deployed, `timeout_seconds`: the app's time per question plus 20 seconds. The model ids come from
+# manifest.yaml. Any other answer (an app without models, `inference: false`, a publisher that
+# predates the fields) leaves the message exactly as it was.
+
+AI_MANIFEST = {**PHRASE_MANIFEST, "models": [{"id": "pippa.fast", "purpose": "Writes the day-by-day plan."},
+                                             {"id": "pippa.small", "purpose": "Checks the plan."}]}
+#: The publisher's answer for it: 90 seconds per question.
+AI_REPLY = {"inference": True, "timeout_seconds": 110}
+AI_MODELS = "`pippa.fast`, `pippa.small`"
+AI_LINE = f"Uses Pippa's AI: {AI_MODELS}; up to 90 seconds per question."
+#: A version that does not use Pippa's AI, as a publisher with the fields answers it (the standard
+#: deploy profile: `inference: false`, the usual 20-second timeout) and as an older publisher does.
+STANDARD_REPLIES = [
+    pytest.param({"inference": False, "timeout_seconds": 20}, id="standard-profile"),
+    pytest.param({}, id="older-publisher"),
+]
+
+
+def with_ai_line(message, line=AI_LINE):
+    """`message` with `line` as its second paragraph, straight after the headline."""
+    headline, rest = message.split("\n\n", 1)
+    return f"{headline}\n\n{line}\n\n{rest}"
+
+
+def ai_line(outcome):
+    """The message's second paragraph, where the line about Pippa's AI goes."""
+    return outcome.message.split("\n\n")[1]
+
+
+def outside_spans(markdown):
+    """What is left once the code spans are taken out. Unlike outside_code, a backslash in a span escapes
+    nothing (as on GitHub), so it is not taken out first."""
+    return re.sub(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", "", markdown)
+
+
+def test_a_first_version_that_uses_pippas_ai_names_its_models_and_its_time_per_question():
+    outcome = published(manifest=AI_MANIFEST, change="first", review_status="draft", live_version=None, **AI_REPLY)
+    assert outcome.uses_ai and outcome.models == ["pippa.fast", "pippa.small"] and outcome.seconds == 90
+    assert outcome.message == with_ai_line(FIRST_MESSAGE)
+    assert outcome.description == DRAFT_STATUS
+
+
+@pytest.mark.parametrize("change", [*hp.CHANGES, ""])
+@pytest.mark.parametrize("reply", [
+    pytest.param({"review_status": "draft", "version": "0.2.0", "live_version": "0.1.0"}, id="draft"),
+    pytest.param({"review_status": "draft", "version": "0.2.0", "live_version": None}, id="nobody-else-has-it"),
+    *PUBLIC_REPLIES,
+])
+def test_the_line_about_pippas_ai_follows_the_headline_and_changes_nothing_else(change, reply):
+    without = published(manifest=AI_MANIFEST, change=change, **reply)
+    outcome = published(manifest=AI_MANIFEST, change=change, **reply, **AI_REPLY)
+    assert outcome.message == with_ai_line(without.message)
+    assert outcome.message.count("Pippa's AI") == 1
+    assert outcome.description == without.description and outcome.public == without.public
+    assert AI_LINE in outcome.summary
+
+
+@pytest.mark.parametrize("change", [*hp.CHANGES, ""])
+def test_adding_the_api_keys_is_still_the_first_step(change):
+    """The line is about the version, so it stays with the headline, before `First, add its API keys`."""
+    outcome = published(manifest=AI_MANIFEST, change=change, check_warnings=WARNINGS,
+                        warnings=[KEYS_WARNING, LEGACY_PUBLISHER], **AI_REPLY)
+    _, line, rest = outcome.message.split("\n\n", 2)
+    assert line == AI_LINE
+    assert rest.startswith(f"{KEYS_SECTION}\n\n#### Try")
+    assert outcome.message.endswith(f"{WARNINGS_TITLE}{hp.fence(outcome.all_warnings)}")
+    assert outcome.description.endswith("; add its API keys in Pippa")
+
+
+@pytest.mark.parametrize("reply", STANDARD_REPLIES)
+def test_a_version_that_does_not_use_pippas_ai_gets_the_message_it_got_before(reply):
+    assert published(manifest=None, guide_url="", **reply).message == EITHER_MESSAGE
+    for manifest in (PHRASE_MANIFEST, AI_MANIFEST):
+        outcome = published(manifest=manifest, change="first", review_status="draft", live_version=None, **reply)
+        assert not outcome.uses_ai
+        assert outcome.message == FIRST_MESSAGE
+
+
+@pytest.mark.parametrize("value", [False, None, 0, 1, 1.0, "true", "True", "yes", [True], {"enabled": True}])
+def test_only_an_inference_that_is_exactly_true_adds_the_line(value):
+    """A JSON `true` and nothing else: a manifest with models and a timeout do not make the line."""
+    outcome = published(manifest=AI_MANIFEST, change="first", review_status="draft", live_version=None,
+                        inference=value, timeout_seconds=110)
+    assert not outcome.uses_ai and outcome.models == [] and outcome.seconds == 0
+    assert outcome.message == FIRST_MESSAGE
+
+
+@pytest.mark.parametrize("timeout, seconds", [
+    (110, "90 seconds"), (30, "10 seconds"), (200, "180 seconds"), (900, "880 seconds"), (21, "1 second"),
+])
+def test_the_time_per_question_is_the_timeout_less_twenty_seconds(timeout, seconds):
+    outcome = published(manifest=AI_MANIFEST, inference=True, timeout_seconds=timeout)
+    assert outcome.seconds == timeout - hp.AI_TIMEOUT_MARGIN_SECONDS
+    assert ai_line(outcome) == f"Uses Pippa's AI: {AI_MODELS}; up to {seconds} per question."
+
+
+@pytest.mark.parametrize("reply", [
+    {}, {"timeout_seconds": None}, {"timeout_seconds": 20}, {"timeout_seconds": 0}, {"timeout_seconds": -110},
+    {"timeout_seconds": 901}, {"timeout_seconds": 10 ** 9}, {"timeout_seconds": True}, {"timeout_seconds": False},
+    {"timeout_seconds": "110"}, {"timeout_seconds": 110.0}, {"timeout_seconds": 110.5}, {"timeout_seconds": [110]},
+    {"timeout_seconds": {"seconds": 110}},
+])
+def test_without_a_usable_timeout_the_line_leaves_out_the_time(reply):
+    outcome = published(manifest=AI_MANIFEST, inference=True, **reply)
+    assert outcome.seconds == 0
+    assert ai_line(outcome) == f"Uses Pippa's AI: {AI_MODELS}."
+
+
+@pytest.mark.parametrize("models, named", [
+    ([{"id": "pippa.reason", "purpose": "Thinks it through."}], "`pippa.reason`"),
+    ([{"id": "pippa.small"}, {"id": "pippa.medium"}, {"id": "pippa.reason"}, {"id": "pippa.fast"}],
+     "`pippa.small`, `pippa.medium`, `pippa.reason`, `pippa.fast`"),
+    ([{"id": "pippa.fast"}, {"id": " pippa.fast "}, {"id": "pippa.fast"}], "`pippa.fast`"),
+    ([{"id": "  pippa.\n fast\t"}], "`pippa. fast`"),
+    ([None, 7, "pippa.fast", ["pippa.fast"], {"id": ""}, {"id": "   "}, {"id": 5}, {"id": None}, {"id": ["x"]},
+      {"purpose": "No id."}, {"id": "pippa.small"}], "`pippa.small`"),
+])
+def test_the_models_are_the_ids_manifest_yaml_declares_each_once_in_order(models, named):
+    outcome = published(manifest={"models": models}, inference=True, timeout_seconds=110)
+    assert ai_line(outcome) == f"Uses Pippa's AI: {named}; up to 90 seconds per question."
+
+
+@pytest.mark.parametrize("manifest", [
+    None, {}, {"models": None}, {"models": []}, {"models": "pippa.fast"}, {"models": {"id": "pippa.fast"}},
+    {"models": [{"id": ""}, "pippa.fast"]},
+])
+def test_without_model_ids_the_line_still_says_it_uses_pippas_ai(manifest):
+    """The publisher's `inference: true` is what counts; the ids from manifest.yaml only name the models."""
+    assert ai_line(published(manifest=manifest, inference=True, timeout_seconds=110)) == (
+        "Uses Pippa's AI; up to 90 seconds per question.")
+    assert ai_line(published(manifest=manifest, inference=True)) == "Uses Pippa's AI."
+
+
+def test_the_model_ids_are_counted_and_cut():
+    many = published(manifest={"models": [{"id": f"pippa.model{n}"} for n in range(20)]}, inference=True)
+    assert many.models == [f"pippa.model{n}" for n in range(hp.MODELS_COUNT)]
+    long = published(manifest={"models": [{"id": "x" * 500}]}, inference=True)
+    assert long.models == ["x" * (hp.MODEL_LIMIT - 3) + "..."]
+
+
+@pytest.mark.parametrize("text", HOSTILE)
+def test_a_model_id_never_becomes_a_link_html_or_a_mention(text):
+    line = ai_line(published(manifest={"models": [{"id": text}]}, inference=True, timeout_seconds=110))
+    assert line.startswith("Uses Pippa's AI: ") and line.endswith("; up to 90 seconds per question.")
+    assert not ACTIVE.search(outside_spans(line)), line
+    # The words are all still there, in order: only the code span's backticks were added.
+    written = f"Uses Pippa's AI: {text}; up to 90 seconds per question."
+    assert re.sub(r"[`\s]", "", line) == re.sub(r"[`\s]", "", written)
+
+
+def test_each_model_id_is_a_code_span_of_its_own():
+    texts = ["@octo", "a`b", "[x](https://example.com)", "<b>bold</b>"]
+    line = ai_line(published(manifest={"models": [{"id": text} for text in texts]}, inference=True,
+                             timeout_seconds=110))
+    assert line == ("Uses Pippa's AI: `@octo`, ``a`b``, `[x](https://example.com)`, `<b>bold</b>`; up to 90 "
+                    "seconds per question.")
+    assert not ACTIVE.search(outside_spans(line))
+
+
+def test_a_model_id_never_starts_a_line_of_the_log(capsys):
+    """The job log prints the message; a line that starts with "::" is a workflow command to the runner."""
+    manifest = {"models": [{"id": "x\n::error::forged"}, {"id": "\n::add-mask::y"}]}
+    outcome = hp.OutcomeFactory(RUN_URL, REF).from_reply({**SUCCESS, **AI_REPLY}, manifest)
+    print(outcome.message)
+    lines = capsys.readouterr().out.splitlines()
+    assert not [line for line in lines if line.lstrip().startswith("::")]
+    assert "Uses Pippa's AI: `x ::error::forged`, `::add-mask::y`; up to 90 seconds per question." in lines
+
+
+def test_main_names_the_models_of_manifest_yaml_for_a_version_that_uses_pippas_ai(app, tmp_path, monkeypatch):
+    (app / "manifest.yaml").write_text(
+        MANIFEST + "models:\n  - id: pippa.fast\n    purpose: Writes the day-by-day plan.\n"
+        "  - id: pippa.small\n    purpose: Checks the plan.\n"
+    )
+    client = FakeClient(json.dumps({**SUCCESS, "change": "first", "review_status": "draft", **AI_REPLY}).encode())
+    real_publisher = hp.LambdaPublisher
+    monkeypatch.setattr(hp, "LambdaPublisher", lambda: real_publisher(client=client, sleep=lambda _: None))
+    monkeypatch.setattr(hp, "ActionsTokenProvider", FakeToken)
+    out = tmp_path / "out"
+    assert hp.main(["--app-dir", str(app), "--run-url", RUN_URL, "--reference", REF, "--out-dir", str(out)]) == 0
+    assert (out / "outcome").read_text() == "success"
+    body = json.loads((out / "comment.json").read_text())["body"]
+    assert body.split("\n\n")[1] == AI_LINE
+    assert AI_LINE in (out / "summary.md").read_text()
+    assert json.loads((out / "status.json").read_text())["description"] == DRAFT_STATUS
+    event = json.loads(client.calls[0]["Payload"])
+    assert set(event) == {"token", "manifest", "code_zip_b64"}
+    assert [model["id"] for model in event["manifest"]["models"]] == ["pippa.fast", "pippa.small"]
+
+
+def test_only_inference_and_timeout_seconds_are_read_from_the_answer(capsys):
+    """A deploy profile, models or anything else the publisher may add never reaches the comment, the status
+    or the log: the models are named from manifest.yaml, the time from `timeout_seconds` alone."""
+    extra = {"deploy_profile": {"kind": "inference", "timeout_seconds": 777, "reserved_concurrency": 6,
+                                "memory_mb": 512},
+             "models": [{"id": "pippa.medium"}], "max_seconds": 555}
+    factory = hp.OutcomeFactory(RUN_URL, REF, "", GUIDE_URL)
+    outcome = factory.from_reply({**SUCCESS, **AI_REPLY, **extra}, AI_MANIFEST)
+    assert outcome.message == published(manifest=AI_MANIFEST, **AI_REPLY).message
+    shown = [outcome.message, outcome.summary, json.dumps(outcome.status_payload()), capsys.readouterr().out]
+    for text in ("777", "555", "pippa.medium", "reserved", "memory"):
+        assert not [where for where in shown if text in where], text
+
+
+def test_the_comment_never_calls_it_inference():
+    """Builders read "Pippa's AI"; "Inference" is already the label of a per-chat switch in the web app."""
+    for change in [*hp.CHANGES, ""]:
+        for extra in ({}, {"timeout_seconds": 110}):
+            assert "nference" not in published(manifest=AI_MANIFEST, change=change, inference=True, **extra).message
+
+
+#: The publisher's refusals of a manifest that declares models: Pippa's AI is not open to apps yet (the
+#: runtime's 403 `inference_disabled`), or `models:`/`inference:` hold something it does not accept (422
+#: `inference_invalid`, "<field>: <problem>"). The publisher marks them `error_kind: "refused"` and
+#: sends the runtime's sentence, which the comment shows as it came.
+AI_REFUSALS = [
+    pytest.param(403, "inference_disabled", "Apps that use Pippa's AI models are not open yet.", id="disabled"),
+    pytest.param(422, "inference_invalid", "inference: declare at least one model under models: to use inference",
+                 id="invalid-without-models"),
+    pytest.param(422, "inference_invalid", "models: model 'pippa.ocr' is not in the approved registry",
+                 id="invalid-model"),
+    pytest.param(422, "inference_invalid", "inference.max_seconds: must be a whole number from 10 to 180",
+                 id="invalid-limit"),
+]
+
+
+@pytest.mark.parametrize("with_reason", [True, False])
+@pytest.mark.parametrize("status, reason, sentence", AI_REFUSALS)
+def test_the_publishers_refusals_about_pippas_ai_are_refused_with_its_sentence(app, status, reason, sentence,
+                                                                             with_reason):
+    reply = refusal_reply(error=sentence, statusCode=status)
+    if with_reason:
+        reply["reason"] = reason
+    run, client = make_run(app, FakeClient(json.dumps(reply).encode()))
+    outcome = run.execute(hp.CheckState())
+    assert len(client.calls) == 1
+    assert outcome.kind == "refused" and outcome.reason == ""
+    body = outcome.comment_payload()["body"]
+    assert body.startswith(f"REFUSED: the app was not published:\n\n```text\n{sentence}\n```\n\n")
+    assert hp.REFUSED_NEXT_STEP in body and "(Reason:" not in body
+    assert "CODE_ERROR" not in body and "Uses Pippa's AI" not in body
+    assert body.endswith(f"Run log: {RUN_URL}")
+    description = hp.truncate(f"Refused: {sentence}", hp.STATUS_DESCRIPTION_LIMIT)
+    assert outcome.status_payload()["description"] == description
+
+
+@pytest.mark.parametrize("status, reason, sentence", AI_REFUSALS)
+def test_without_the_publishers_refused_kind_they_stay_code_errors_as_before(app, status, reason, sentence):
+    """The publisher decides what is REFUSED; a reason alone never makes a refusal here, so a publisher that
+    predates these reasons still gets the sentence shown, as a code error."""
+    reply = {"statusCode": status, "ok": False, "error_class": "code", "error": sentence, "reason": reason}
+    run, _ = make_run(app, FakeClient(json.dumps(reply).encode()))
+    outcome = run.execute(hp.CheckState())
+    assert outcome.kind == "code"
+    assert f"```text\n{sentence}\n```" in outcome.comment_payload()["body"]
