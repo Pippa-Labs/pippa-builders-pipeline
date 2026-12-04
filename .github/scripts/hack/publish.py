@@ -12,7 +12,9 @@ carries a token requested for that attempt: the publisher accepts a token once.
 A published app whose API keys are not all added yet says so first, apart from
 the warnings that a push fixes. A published version that uses Pippa's AI models
 (the publisher answers `inference: true`) also names the models manifest.yaml
-declares and how long it may work on one question.
+declares and how long it may work on one question. A published version that acts
+for people (the publisher answers `actions: true`) also says which details it may
+use, where it sends them and what it asks before doing.
 
 A run the account that pushed did not start (GITHUB_TRIGGERING_ACTOR is not
 GITHUB_ACTOR: somebody else's re-run) stops before anything else, with exit
@@ -95,6 +97,26 @@ VERSION_LIMIT = 40
 #: apps), each cut to this many characters.
 MODELS_COUNT = 8
 MODEL_LIMIT = 40
+#: The details an app that acts for people may use, as words for its builder (action apps: the
+#: platform's list of `data_scopes` ids). An id that is not here is named as written, in a code span.
+SCOPE_WORDS = {
+    "name": "name",
+    "email": "email address",
+    "phone": "phone number",
+    "location": "town or area",
+    "calendar_availability": "busy times (next 14 days, times only)",
+    "party_size": "number of people",
+    "date_time": "date and time",
+    "notes": "notes",
+}
+#: What the line about acting for people names from manifest.yaml: at most this many of each (the
+#: most Pippa accepts), each cut to this many characters.
+SCOPES_COUNT = 12
+HOSTS_COUNT = 5
+ACTIONS_COUNT = 10
+SCOPE_LIMIT = 40
+HOST_LIMIT = 253
+ACTION_TITLE_LIMIT = 60
 #: A version that uses Pippa's AI runs in a Lambda whose timeout (the publisher's `timeout_seconds`)
 #: is its time per question plus this margin, so that it can still finish cleanly when the time for
 #: a question runs out. The comment names the time per question, not the timeout.
@@ -355,6 +377,29 @@ def model_ids(manifest: Mapping[str, Any] | None) -> list[str]:
     return ids[:MODELS_COUNT]
 
 
+def _texts(items: Any, key: str, limit: int, count: int) -> list[str]:
+    """`key` of each mapping in `items`, whitespace collapsed and cut, each once, in order."""
+    found: list[str] = []
+    for item in items if isinstance(items, list) else []:
+        value = item.get(key) if isinstance(item, dict) else None
+        text = truncate(" ".join(value.split()), limit) if isinstance(value, str) else ""
+        if text and text not in found:
+            found.append(text)
+    return found[:count]
+
+
+def acting_parts(manifest: Mapping[str, Any] | None) -> tuple[list[str], list[str], list[str]]:
+    """The `data_scopes` ids, `destinations` hosts and `actions` titles manifest.yaml declares.
+
+    Pippa checked them before it published the version, so they are only read here: an entry of
+    another shape is left out, never guessed.
+    """
+    manifest = manifest or {}
+    return (_texts(manifest.get("data_scopes"), "id", SCOPE_LIMIT, SCOPES_COUNT),
+            _texts(manifest.get("destinations"), "host", HOST_LIMIT, HOSTS_COUNT),
+            _texts(manifest.get("actions"), "title", ACTION_TITLE_LIMIT, ACTIONS_COUNT))
+
+
 def next_version(version: str) -> str:
     """The patch release after version (0.2.0 -> 0.2.1), or "" for a number of another shape."""
     match = PATCH_VERSION.fullmatch(version)
@@ -517,6 +562,11 @@ class Published(Outcome):
         #: say), read only for a version that uses Pippa's AI.
         self.models = model_ids(manifest) if self.uses_ai else []
         self.seconds = seconds_per_question(reply) if self.uses_ai else 0
+        #: This version acts for people (action apps): the publisher answers `actions: true`, and
+        #: nothing else counts. What it may use, where it sends it and what it asks before doing
+        #: come from manifest.yaml, read only for such a version.
+        self.acts = reply.get("actions") is True
+        self.scopes, self.hosts, self.titles = acting_parts(manifest) if self.acts else ([], [], [])
 
     @property
     def description(self) -> str:
@@ -542,7 +592,7 @@ class Published(Outcome):
 
     @property
     def message(self) -> str:
-        sections = [self._headline(), self._ai()]
+        sections = [self._headline(), self._ai(), self._acts()]
         if self.keys_missing:
             sections.append(self._keys())
         sections.append(self._try_it())
@@ -617,6 +667,26 @@ class Published(Outcome):
             return f"Uses Pippa's AI{models}."
         unit = "second" if self.seconds == 1 else "seconds"
         return f"Uses Pippa's AI{models}; up to {self.seconds} {unit} per question."
+
+    def _acts(self) -> str:
+        """The line about acting for people, after the one about Pippa's AI; "" for a version that
+        does not act for people.
+
+        "Acts for people: may use <details>; sends only to <hosts>; asks before: <titles>." A part
+        manifest.yaml gives nothing for is left out (an app may declare no details at all). The
+        details are Pippa's own words, an unknown id and every host a code span of its own, and the
+        titles plain words: none of them can become a link, HTML or a mention.
+        """
+        if not self.acts:
+            return ""
+        words = [SCOPE_WORDS.get(scope) or code_span(scope) for scope in self.scopes]
+        parts = [f"may use {', '.join(words)}" if words else "uses none of a person's details"]
+        if self.hosts:
+            parts.append(f"sends only to {', '.join(code_span(host) for host in self.hosts)}")
+        if self.titles:
+            parts.append(
+                f"asks before: {', '.join(md_text(title, ACTION_TITLE_LIMIT) for title in self.titles)}")
+        return f"Acts for people: {'; '.join(parts)}."
 
     def _keys(self) -> str:
         keys = "\n".join(f" WARN {sentence}" for sentence in self.keys_missing)

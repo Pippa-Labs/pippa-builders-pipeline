@@ -1936,3 +1936,216 @@ def test_without_the_publishers_refused_kind_they_stay_code_errors_as_before(app
     outcome = run.execute(hp.CheckState())
     assert outcome.kind == "code"
     assert f"```text\n{sentence}\n```" in outcome.comment_payload()["body"]
+
+
+# ---- a version that acts for people: what it may use, where it sends it, what it asks before ----
+#
+# For such a version (action apps) the publisher's success answer says `actions: true`. The details,
+# hosts and action titles come from manifest.yaml's `data_scopes`, `destinations` and `actions`, which
+# Pippa checked before it published. Any other answer leaves the message exactly as it was.
+
+ACT_MANIFEST = {
+    **PHRASE_MANIFEST,
+    "data_scopes": [{"id": "name", "why": "The restaurant needs a name for the booking."},
+                    {"id": "phone", "why": "The restaurant calls this number."},
+                    {"id": "party_size", "why": "To book a table of the right size."}],
+    "destinations": [{"host": "sandbox.getpippa.ai", "purpose": "Pippa's booking sandbox."}],
+    "actions": [{"id": "book_table", "title": "Book a table", "irreversible": True},
+                {"id": "cancel_booking", "title": "Cancel a booking", "irreversible": True}],
+    "privacy_note": "Table Booker sends your name and phone number to the restaurant, only when you confirm.",
+}
+#: The publisher's answer for it (an action app without models: 30 s plus 20).
+ACT_REPLY = {"actions": True, "inference": False, "timeout_seconds": 50}
+ACT_LINE = ("Acts for people: may use name, phone number, number of people; sends only to "
+            "`sandbox.getpippa.ai`; asks before: Book a table, Cancel a booking.")
+
+
+def act_line(outcome):
+    """The message's second paragraph, where the line about acting for people goes (no AI line)."""
+    return outcome.message.split("\n\n")[1]
+
+
+def test_a_first_version_that_acts_for_people_says_what_it_may_use_where_and_when():
+    outcome = published(manifest=ACT_MANIFEST, change="first", review_status="draft", live_version=None,
+                        **ACT_REPLY)
+    assert outcome.acts and outcome.scopes == ["name", "phone", "party_size"]
+    assert outcome.hosts == ["sandbox.getpippa.ai"] and outcome.titles == ["Book a table", "Cancel a booking"]
+    assert outcome.message == with_ai_line(FIRST_MESSAGE, ACT_LINE)
+    assert outcome.description == DRAFT_STATUS
+
+
+@pytest.mark.parametrize("change", [*hp.CHANGES, ""])
+@pytest.mark.parametrize("reply", [
+    pytest.param({"review_status": "draft", "version": "0.2.0", "live_version": "0.1.0"}, id="draft"),
+    pytest.param({"review_status": "draft", "version": "0.2.0", "live_version": None}, id="nobody-else-has-it"),
+    *PUBLIC_REPLIES,
+])
+def test_the_line_follows_the_headline_and_changes_nothing_else(change, reply):
+    without = published(manifest=ACT_MANIFEST, change=change, **reply)
+    outcome = published(manifest=ACT_MANIFEST, change=change, **reply, **ACT_REPLY)
+    assert outcome.message == with_ai_line(without.message, ACT_LINE)
+    assert outcome.message.count("Acts for people") == 1
+    assert outcome.description == without.description and outcome.public == without.public
+    assert ACT_LINE in outcome.summary
+
+
+def test_with_pippas_ai_too_the_ai_line_comes_first():
+    manifest = {**ACT_MANIFEST, "models": AI_MANIFEST["models"]}
+    outcome = published(manifest=manifest, change="first", review_status="draft", live_version=None,
+                        actions=True, inference=True, timeout_seconds=110)
+    headline, ai, acts, rest = outcome.message.split("\n\n", 3)
+    assert (ai, acts) == (AI_LINE, ACT_LINE)
+    assert outcome.message == with_ai_line(with_ai_line(FIRST_MESSAGE, ACT_LINE), AI_LINE)
+
+
+@pytest.mark.parametrize("change", [*hp.CHANGES, ""])
+def test_adding_the_api_keys_still_comes_after_the_line(change):
+    outcome = published(manifest=ACT_MANIFEST, change=change, warnings=[KEYS_WARNING], **ACT_REPLY)
+    _, line, rest = outcome.message.split("\n\n", 2)
+    assert line == ACT_LINE and rest.startswith(KEYS_SECTION)
+
+
+@pytest.mark.parametrize("value", [False, None, 0, 1, "true", "True", [True], {"enabled": True}])
+def test_only_actions_that_is_exactly_true_adds_the_line(value):
+    """A JSON `true` and nothing else: a manifest with the blocks alone does not make the line."""
+    outcome = published(manifest=ACT_MANIFEST, change="first", review_status="draft", live_version=None,
+                        actions=value)
+    assert not outcome.acts and (outcome.scopes, outcome.hosts, outcome.titles) == ([], [], [])
+    assert outcome.message == FIRST_MESSAGE
+
+
+@pytest.mark.parametrize("reply", STANDARD_REPLIES)
+def test_a_version_that_does_not_act_for_people_gets_the_message_it_got_before(reply):
+    for manifest in (PHRASE_MANIFEST, ACT_MANIFEST):
+        outcome = published(manifest=manifest, change="first", review_status="draft", live_version=None, **reply)
+        assert outcome.message == FIRST_MESSAGE
+        assert "Acts for people" not in outcome.summary
+
+
+@pytest.mark.parametrize("scopes, words", [
+    ([{"id": "email"}, {"id": "location"}, {"id": "calendar_availability"}, {"id": "date_time"},
+      {"id": "notes"}],
+     "email address, town or area, busy times (next 14 days, times only), date and time, notes"),
+    ([{"id": "phone"}, {"id": "phone"}, {"id": " phone "}], "phone number"),
+    ([{"id": "shoe_size"}, {"id": "name"}], "`shoe_size`, name"),
+    ([None, 5, "name", {"why": "no id"}, {"id": ""}, {"id": 7}, {"id": "notes"}], "notes"),
+])
+def test_the_details_are_pippas_words_each_once_in_order(scopes, words):
+    line = act_line(published(manifest={**ACT_MANIFEST, "data_scopes": scopes}, **ACT_REPLY))
+    assert line.startswith(f"Acts for people: may use {words}; sends only to ")
+
+
+@pytest.mark.parametrize("scopes", [None, [], "name", {"id": "name"}, [{"id": "  "}]])
+def test_an_app_that_uses_no_details_says_so(scopes):
+    manifest = {**ACT_MANIFEST, "data_scopes": scopes}
+    assert act_line(published(manifest=manifest, **ACT_REPLY)) == (
+        "Acts for people: uses none of a person's details; sends only to `sandbox.getpippa.ai`; asks before: "
+        "Book a table, Cancel a booking.")
+
+
+def test_a_part_manifest_yaml_gives_nothing_for_is_left_out():
+    manifest = {key: value for key, value in ACT_MANIFEST.items() if key not in ("destinations", "actions")}
+    assert act_line(published(manifest=manifest, **ACT_REPLY)) == (
+        "Acts for people: may use name, phone number, number of people.")
+    assert act_line(published(manifest=None, **ACT_REPLY)) == "Acts for people: uses none of a person's details."
+
+
+def test_several_hosts_each_in_a_code_span():
+    manifest = {**ACT_MANIFEST, "destinations": [{"host": "api.example.com"}, {"host": "www.example.org"},
+                                                 {"host": "api.example.com"}]}
+    assert "sends only to `api.example.com`, `www.example.org`;" in act_line(published(manifest=manifest,
+                                                                                     **ACT_REPLY))
+
+
+def test_the_parts_are_counted_and_cut():
+    many = published(manifest={"data_scopes": [{"id": f"s{n}"} for n in range(30)],
+                               "destinations": [{"host": f"h{n}.example.com"} for n in range(30)],
+                               "actions": [{"title": f"Action {n}"} for n in range(30)]}, **ACT_REPLY)
+    assert (len(many.scopes), len(many.hosts), len(many.titles)) == (
+        hp.SCOPES_COUNT, hp.HOSTS_COUNT, hp.ACTIONS_COUNT)
+    long = published(manifest={"actions": [{"title": "x" * 500}], "data_scopes": [{"id": "y" * 500}]},
+                     **ACT_REPLY)
+    assert long.titles == ["x" * (hp.ACTION_TITLE_LIMIT - 3) + "..."]
+    assert long.scopes == ["y" * (hp.SCOPE_LIMIT - 3) + "..."]
+
+
+@pytest.mark.parametrize("text", HOSTILE)
+def test_a_title_host_or_unknown_detail_never_becomes_a_link_html_or_a_mention(text):
+    manifest = {"data_scopes": [{"id": text}], "destinations": [{"host": text}], "actions": [{"title": text}]}
+    line = act_line(published(manifest=manifest, **ACT_REPLY))
+    assert line.startswith("Acts for people: may use ") and line.endswith(".")
+    # The details and the hosts are code spans (a backslash in one escapes nothing, as on GitHub);
+    # the titles are escaped text.
+    spans, titles = line[:-1].split("; asks before: ")
+    assert not ACTIVE.search(outside_spans(spans)), spans
+    assert not ACTIVE.search(outside_code(titles)), titles
+    assert not LINE_MARKER.match(titles)
+
+
+def test_a_title_never_starts_a_line_of_the_log(capsys):
+    manifest = {**ACT_MANIFEST, "actions": [{"title": "x\n::error::forged"}, {"title": "\n::add-mask::y"}],
+                "destinations": [{"host": "a\n::warning::b"}]}
+    outcome = hp.OutcomeFactory(RUN_URL, REF).from_reply({**SUCCESS, **ACT_REPLY}, manifest)
+    print(outcome.message)
+    lines = capsys.readouterr().out.splitlines()
+    assert not [line for line in lines if line.lstrip().startswith("::")]
+
+
+def test_only_actions_is_read_from_the_answer(capsys):
+    """Whatever else the publisher may add never reaches the comment, the status or the log."""
+    extra = {"deploy_profile": {"kind": "action", "network": "isolated", "timeout_seconds": 777},
+             "network_detail": "net-canary-1234", "role": "role-canary-5678"}
+    factory = hp.OutcomeFactory(RUN_URL, REF, "", GUIDE_URL)
+    outcome = factory.from_reply({**SUCCESS, **ACT_REPLY, **extra}, ACT_MANIFEST)
+    assert outcome.message == published(manifest=ACT_MANIFEST, **ACT_REPLY).message
+    shown = [outcome.message, outcome.summary, json.dumps(outcome.status_payload()), capsys.readouterr().out]
+    for text in ("777", "isolated", "net-canary", "role-canary"):
+        assert not [where for where in shown if text in where], text
+
+
+def test_main_says_what_a_version_that_acts_for_people_may_do(app, tmp_path, monkeypatch):
+    (app / "manifest.yaml").write_text(
+        MANIFEST
+        + "data_scopes:\n  - id: name\n    why: The restaurant needs a name for the booking.\n"
+        + "  - id: phone\n    why: The restaurant calls this number.\n"
+        + "  - id: party_size\n    why: To book a table of the right size.\n"
+        + "destinations:\n  - host: sandbox.getpippa.ai\n    purpose: Pippa's booking sandbox.\n"
+        + "actions:\n  - id: book_table\n    title: Book a table\n  - id: cancel_booking\n"
+        + "    title: Cancel a booking\n"
+    )
+    client = FakeClient(json.dumps({**SUCCESS, "change": "first", "review_status": "draft", **ACT_REPLY}).encode())
+    real_publisher = hp.LambdaPublisher
+    monkeypatch.setattr(hp, "LambdaPublisher", lambda: real_publisher(client=client, sleep=lambda _: None))
+    monkeypatch.setattr(hp, "ActionsTokenProvider", FakeToken)
+    out = tmp_path / "out"
+    assert hp.main(["--app-dir", str(app), "--run-url", RUN_URL, "--reference", REF, "--out-dir", str(out)]) == 0
+    body = json.loads((out / "comment.json").read_text())["body"]
+    assert body.split("\n\n")[1] == ACT_LINE
+    assert ACT_LINE in (out / "summary.md").read_text()
+    event = json.loads(client.calls[0]["Payload"])
+    assert [item["id"] for item in event["manifest"]["actions"]] == ["book_table", "cancel_booking"]
+
+
+#: The publisher's refusals of an app that acts for people: its blocks are not ones
+#: Pippa accepts, it asks for payments, acting for people is switched off, or its version is not in the
+#: isolated network. The publisher marks them `error_kind: "refused"` and sends the runtime's sentence.
+ACT_REFUSALS = [
+    pytest.param(422, "actions_invalid", "data_scopes: 'shoe_size' is not a detail Pippa can share.",
+                 id="invalid"),
+    pytest.param(422, "payments_not_supported", "Payments aren't supported yet: an app can't take payments or "
+                 "ask for payment details. Remove 'card_number'.", id="payments"),
+    pytest.param(403, "actions_disabled", "Apps that act for people are not open yet.", id="disabled"),
+    pytest.param(422, "actions_not_isolated", "This version isn't in Pippa's isolated network.",
+                 id="not-isolated"),
+]
+
+
+@pytest.mark.parametrize("status, reason, sentence", ACT_REFUSALS)
+def test_the_publishers_refusals_of_an_app_that_acts_for_people_are_refused(app, status, reason, sentence):
+    reply = refusal_reply(error=sentence, statusCode=status)
+    run, client = make_run(app, FakeClient(json.dumps(reply).encode()))
+    outcome = run.execute(hp.CheckState())
+    assert outcome.kind == "refused" and outcome.reason == ""
+    body = outcome.comment_payload()["body"]
+    assert body.startswith(f"REFUSED: the app was not published:\n\n```text\n{sentence}\n```\n\n")
+    assert "Acts for people" not in body and "CODE_ERROR" not in body
