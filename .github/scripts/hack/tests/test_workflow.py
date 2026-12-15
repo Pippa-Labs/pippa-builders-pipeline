@@ -6,10 +6,13 @@ import pytest
 import yaml
 
 from conftest import REPO
+from test_release import release
 from workflow_expressions import Status, runs
 
 WORKFLOW = REPO / ".github" / "workflows" / "reusable-hack-publish.yml"
 OWN_PREFIX = "Pippa-Labs/pippa-builders-pipeline/.github/actions/"
+#: `main` on main and in pull requests; the release's own tag on a hack-vX.Y.Z tag (see test_release.py).
+OWN_REF = release.expected_ref(REPO)
 SHA_PIN = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 GUARD = ("github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository_owner == 'Pippa-Labs' "
          "&& startsWith(github.event.repository.name, 'pippa-hack-') && !github.event.repository.fork "
@@ -92,6 +95,14 @@ def test_only_the_check_job_runs_app_code_and_it_cannot_request_a_token(workflow
         assert "check" not in step_names(workflow, job), job
         for step in steps(workflow, job):
             assert "pip install" not in step.get("run", ""), job
+
+
+def test_the_job_that_runs_app_code_can_reach_no_credentials(workflow):
+    check = workflow["jobs"]["check"]
+    assert check["permissions"] == {"contents": "read"}
+    assert "environment" not in check and "secrets" not in check
+    assert "secrets." not in yaml.safe_dump(check)
+    assert not any("configure-aws-credentials" in step.get("uses", "") for step in steps(workflow, "check"))
 
 
 def test_the_sdk_job_checks_out_nothing(workflow):
@@ -273,7 +284,7 @@ def test_no_private_pipeline_in_sources():
 def test_actions_are_pinned():
     for ref in all_uses():
         if ref.startswith(OWN_PREFIX):
-            assert ref.endswith("@main"), ref
+            assert ref.endswith(f"@{OWN_REF}"), ref
         else:
             assert SHA_PIN.match(ref), ref
 

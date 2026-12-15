@@ -114,4 +114,10 @@ python -m pytest .github/scripts/hack/tests
 
 The scripts are bash and the tests stub `gh`, `aws`, `pip` and `gitleaks` (`openssl` and GNU `tar` are used as they are), so run them on Linux (or WSL) with LF line endings. The workflow's `if` conditions are evaluated as GitHub does by `tests/workflow_expressions.py`, a small parser of the expression language (strings compare without case, `&&`/`||` return an operand, an `if` without a status function gets `success() &&`), so the tests can play a run or a re-run of single jobs through the real conditions. The tests of `secret_scan.py` against the real gitleaks run when `HACK_TEST_GITLEAKS` names a gitleaks 8.30.1 binary (or `gitleaks` 8.30.1 is on `PATH`) and are skipped otherwise. `HACK_GITLEAKS_BIN` makes `prepare.sh` use a given gitleaks instead of the pinned download; it is ignored inside GitHub Actions.
 
-`publish.py`, `secret_scan.py`, `gitleaks.toml`, `nothing_to_publish.py`, `personal_data.py` and their tests, and `tests/workflow_expressions.py` with its tests, are the same files as in `Pippa-Labs/pippa-common-pipeline` (the private pipeline); change both together.
+`publish.py`, `secret_scan.py`, `gitleaks.toml`, `nothing_to_publish.py`, `personal_data.py` and their tests, and `tests/workflow_expressions.py` with its tests, are the same files as in `Pippa-Labs/pippa-common-pipeline` (the private pipeline); change both together. So are `scripts/release-hack.py` and `tests/test_release.py`.
+
+Every pull request runs all of this in `hack-tests` (`.github/workflows/hack-tests.yml`, a required check), with actionlint and shellcheck.
+
+## Versions and changes
+
+Releases are tags: `hack-vX.Y.Z` (immutable), `hack-v1-next` (canary repositories) and `hack-v1` (everyone), made with `scripts/release-hack.py`, whose release commit pins the workflow's own actions to the release tag. How a change is reviewed, released, tried on canaries and rolled back: [CHANGE_PROCESS.md](CHANGE_PROCESS.md). Moving the callers from `@main` to `@hack-v1`: [MIGRATION.md](MIGRATION.md). What the scans catch and what builder code can reach: [PIPELINE_SECURITY.md](PIPELINE_SECURITY.md).
