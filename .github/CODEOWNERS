@@ -1,0 +1,4 @@
+# Code owners: every pull request needs the approval of one of them before it can be merged
+# (the main ruleset requires code-owner review). Everything in this repository is the publish
+# pipeline of the public builder repositories. See CHANGE_PROCESS.md.
+* @alex-candea-liftr @dafyddbiffen
