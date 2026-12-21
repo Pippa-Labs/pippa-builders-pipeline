@@ -1,0 +1,6 @@
+# Code owners: every pull request needs the approval of one of them before it can be merged
+# (the main ruleset requires code-owner review). Everything in this repository is the publish
+# pipeline of the public builder repositories. See CHANGE_PROCESS.md.
+# A team, not named people: this repository is public and the organisation has no public
+# members. The team must exist (organisation admin) before this file takes effect.
+* @Pippa-Labs/pipeline-owners

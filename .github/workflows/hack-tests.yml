@@ -1,0 +1,90 @@
+name: hack-tests
+
+# Lint and tests of the hackathon publish pipeline, on every pull request (the required check
+# `hack-tests`), on main, and on every release tag hack-vX.Y.Z: on a release tag the tests also
+# check that the hack workflow calls its own actions at that tag and nothing at @main
+# (.github/scripts/hack/tests/test_release.py). Read-only: no secrets, no OIDC token.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags:
+      - "hack-v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hack-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  hack-tests:
+    name: hack-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      ACTIONLINT_VERSION: "1.7.12"
+      # actionlint_1.7.12_linux_amd64.tar.gz, from the release's actionlint_1.7.12_checksums.txt
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+      PYTEST_VERSION: "9.2.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/actionlint.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "${RUNNER_TEMP}/actionlint" -color
+
+      # shellcheck is installed on the runner image; .shellcheckrc sets the source path.
+      - name: shellcheck
+        shell: bash
+        run: find .github -name '*.sh' -print0 | xargs -0 shellcheck -x -S warning
+
+      - name: Install the test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --no-input --require-hashes -r .github/scripts/hack/requirements.txt
+          python -m pip install --disable-pip-version-check --no-input "pytest==${PYTEST_VERSION}"
+
+      # The real-binary secret-scan tests use the gitleaks version and SHA-256 pinned in secret_scan.py.
+      - name: Fetch the pinned gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r url sha < <(python -I -c '
+          import sys
+          sys.path.insert(0, ".github/scripts/hack")
+          import secret_scan
+          print(secret_scan.GITLEAKS_URL, secret_scan.GITLEAKS_SHA256)')
+          archive="${RUNNER_TEMP}/gitleaks.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "$url"
+          echo "${sha}  ${archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/gitleaks"
+          tar -xzf "$archive" -C "${RUNNER_TEMP}/gitleaks" gitleaks
+          echo "HACK_TEST_GITLEAKS=${RUNNER_TEMP}/gitleaks/gitleaks" >> "$GITHUB_ENV"
+
+      - name: Tests
+        shell: bash
+        env:
+          # Set only on a release tag push: the tests then require every own action @<this tag>.
+          HACK_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: python -m pytest -q .github/scripts/hack/tests
